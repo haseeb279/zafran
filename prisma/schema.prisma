@@ -1,0 +1,386 @@
+// Zafran — multi-tenant restaurant platform
+// Every business row carries tenantId. One database serves every white-label client.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Tenant {
+  id              String   @id @default(cuid())
+  slug            String   @unique
+  name            String
+  defaultLocale   String   @default("en")
+  locales         String[] @default(["en", "ar"])
+  currency        String   @default("QAR")
+  timezone        String   @default("Asia/Qatar")
+  /// Brand colours, fonts, logo (see src/lib/types.ts → Theme)
+  theme           Json     @default("{}")
+  /// Localised marketing content, contact, opening hours (→ Content)
+  content         Json     @default("{}")
+  /// Meta tags, keywords, analytics, schema.org data (→ Seo)
+  seo             Json     @default("{}")
+  /// Ordering rules: modes, fees, tax, minimum order (→ Settings)
+  settings        Json     @default("{}")
+  /// "stripe" | "tap" | "none"
+  paymentProvider String   @default("none")
+  /// AES-256-GCM encrypted JSON of the tenant's payment keys
+  paymentSecrets  String?
+  orderSeq        Int      @default(1000)
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  domains    Domain[]
+  users      AdminUser[]
+  categories Category[]
+  items      MenuItem[]
+  orders     Order[]
+  tables     DiningTable[]
+  sessions   TableSession[]
+  branches   Branch[]
+  promos     Promo[]
+  customers  Customer[]
+}
+
+/// A physical location. Every tenant has at least one.
+model Branch {
+  id              String        @id @default(cuid())
+  tenantId        String
+  tenant          Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  slug            String
+  name            Json
+  address         Json          @default("{}")
+  phone           String        @default("")
+  whatsapp        String?
+  mapUrl          String?
+  lat             Float?
+  lng             Float?
+  /// DayHours[] — same shape as Content.hours
+  hours           Json          @default("[]")
+  acceptingOrders Boolean       @default(true)
+  active          Boolean       @default(true)
+  sort            Int           @default(0)
+  createdAt       DateTime      @default(now())
+  orders          Order[]
+  tables          DiningTable[]
+  staff           AdminUser[]
+
+  @@unique([tenantId, slug])
+}
+
+enum PromoType {
+  PERCENT
+  FIXED
+  FREE_DELIVERY
+}
+
+model Promo {
+  id          String    @id @default(cuid())
+  tenantId    String
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  code        String
+  description String?
+  type        PromoType
+  /// PERCENT: whole percent · FIXED: minor units · FREE_DELIVERY: ignored
+  value       Int       @default(0)
+  /// PERCENT only: cap in minor units
+  maxDiscount Int?
+  minOrder    Int       @default(0)
+  startsAt    DateTime?
+  endsAt      DateTime?
+  maxUses     Int?
+  perCustomer Int?
+  usedCount   Int       @default(0)
+  active      Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+
+  @@unique([tenantId, code])
+}
+
+/// A guest, identified by phone number within one restaurant. Holds loyalty points.
+model Customer {
+  id          String    @id @default(cuid())
+  tenantId    String
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  phone       String
+  name        String
+  email       String?
+  points      Int       @default(0)
+  orderCount  Int       @default(0)
+  totalSpent  Int       @default(0)
+  lastOrderAt DateTime?
+  otpHash     String?
+  otpExpires  DateTime?
+  otpTries    Int       @default(0)
+  createdAt   DateTime  @default(now())
+  orders      Order[]
+
+  @@unique([tenantId, phone])
+}
+
+model Domain {
+  id       String @id @default(cuid())
+  host     String @unique
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  STAFF
+}
+
+model AdminUser {
+  id           String   @id @default(cuid())
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  email        String
+  name         String
+  passwordHash String
+  role         Role     @default(MANAGER)
+  /// When set, this person only sees this branch's orders, tables and kitchen
+  branchId     String?
+  branch       Branch?  @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  createdAt    DateTime @default(now())
+
+  @@unique([tenantId, email])
+}
+
+model Category {
+  id          String     @id @default(cuid())
+  tenantId    String
+  tenant      Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  slug        String
+  /// { en, ar, ur }
+  name        Json
+  description Json?
+  sort        Int        @default(0)
+  active      Boolean    @default(true)
+  /// Time-based menus: weekdays (0=Sun) — empty = every day
+  days        Int[]      @default([])
+  /// "HH:MM" window in the tenant timezone — null = all day (may cross midnight)
+  fromTime    String?
+  toTime      String?
+  /// Seasonal window, e.g. Ramadan
+  startDate   DateTime?
+  endDate     DateTime?
+  createdAt   DateTime   @default(now())
+  items       MenuItem[]
+
+  @@unique([tenantId, slug])
+}
+
+model MenuItem {
+  id             String        @id @default(cuid())
+  tenantId       String
+  tenant         Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  categoryId     String
+  category       Category      @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  slug           String
+  name           Json
+  description    Json          @default("{}")
+  /// Minor currency units (QAR 52.00 → 5200)
+  price          Int
+  compareAtPrice Int?
+  image          String?
+  /// vegetarian, vegan, halal, chef, bestseller, new, gluten_free
+  tags           String[]      @default([])
+  spiceLevel     Int           @default(0)
+  /// Guests may pick Mild / Normal / Spicy for this dish
+  spiceAdjustable Boolean      @default(true)
+  /// Food cost in minor units — powers menu-engineering analysis
+  costPrice      Int?
+  calories       Int?
+  allergens      String[]      @default([])
+  available      Boolean       @default(true)
+  /// Branch ids where this dish is currently sold out
+  unavailableAt  String[]      @default([])
+  featured       Boolean       @default(false)
+  sort           Int           @default(0)
+  seoTitle       Json?
+  seoDescription Json?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  optionGroups   OptionGroup[]
+
+  @@unique([tenantId, slug])
+  @@index([tenantId, categoryId])
+}
+
+model OptionGroup {
+  id      String   @id @default(cuid())
+  itemId  String
+  item    MenuItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  name    Json
+  min     Int      @default(0)
+  max     Int      @default(1)
+  sort    Int      @default(0)
+  options Option[]
+}
+
+model Option {
+  id         String      @id @default(cuid())
+  groupId    String
+  group      OptionGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  name       Json
+  priceDelta Int         @default(0)
+  sort       Int         @default(0)
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  RECEIVED
+  PREPARING
+  READY
+  OUT_FOR_DELIVERY
+  COMPLETED
+  CANCELLED
+}
+
+enum OrderMode {
+  DELIVERY
+  PICKUP
+  DINE_IN
+}
+
+enum PaymentMethod {
+  ONLINE
+  CASH
+  /// Dine-in "pay at the end": added to the table's open bill
+  TAB
+}
+
+enum PaymentStatus {
+  UNPAID
+  PAID
+  FAILED
+  REFUNDED
+}
+
+model Order {
+  id              String        @id @default(cuid())
+  tenantId        String
+  tenant          Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  number          Int
+  status          OrderStatus   @default(PENDING_PAYMENT)
+  mode            OrderMode
+  locale          String        @default("en")
+  customerName    String
+  phone           String
+  email           String?
+  address         String?
+  notes           String?
+  subtotal        Int
+  deliveryFee     Int           @default(0)
+  tax             Int           @default(0)
+  total           Int
+  currency        String
+  paymentMethod   PaymentMethod
+  paymentStatus   PaymentStatus @default(UNPAID)
+  paymentProvider String?
+  paymentRef      String?
+  branchId        String?
+  branch          Branch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  customerId      String?
+  customer        Customer?     @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  discount        Int           @default(0)
+  promoCode       String?
+  pointsRedeemed  Int           @default(0)
+  pointsEarned    Int           @default(0)
+  tableLabel      String?
+  sessionId       String?
+  session         TableSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  /// 1–5 overall stars, left by the guest after completion
+  rating          Int?
+  ratingComment   String?
+  ratedAt         DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  items           OrderItem[]
+
+  @@unique([tenantId, number])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, branchId, status])
+  @@index([paymentRef])
+}
+
+model OrderItem {
+  id        String  @id @default(cuid())
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  itemId    String?
+  /// Snapshots — menu edits never rewrite order history
+  name      String
+  unitPrice Int
+  quantity  Int
+  options   Json    @default("[]")
+  lineTotal Int
+  /// "mild" | "normal" | "spicy"
+  spice     String?
+  /// Guest's special instructions for this line
+  note      String?
+  /// 1–5 stars for this dish
+  rating    Int?
+
+  @@index([itemId])
+}
+
+/// A physical table. Its token is encoded in the printed QR code.
+model DiningTable {
+  id        String         @id @default(cuid())
+  tenantId  String
+  tenant    Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branchId  String
+  branch    Branch         @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  label     String
+  token     String         @unique
+  seats     Int?
+  active    Boolean        @default(true)
+  createdAt DateTime       @default(now())
+  sessions  TableSession[]
+
+  @@unique([branchId, label])
+}
+
+enum SessionStatus {
+  OPEN
+  CLOSED
+}
+
+/// An open bill at a table (used when the restaurant chooses "pay at the end").
+model TableSession {
+  id            String        @id @default(cuid())
+  tenantId      String
+  tenant        Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tableId       String
+  table         DiningTable   @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  status        SessionStatus @default(OPEN)
+  billRequested Boolean       @default(false)
+  waiterCalled  Boolean       @default(false)
+  openedAt      DateTime      @default(now())
+  closedAt      DateTime?
+  orders        Order[]
+  payments      SessionPayment[]
+
+  @@index([tenantId, status])
+}
+
+/// One online payment toward a table bill — several of these make a split bill.
+model SessionPayment {
+  id        String        @id @default(cuid())
+  sessionId String
+  session   TableSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  amount    Int
+  provider  String
+  ref       String?
+  status    PaymentStatus @default(UNPAID)
+  createdAt DateTime      @default(now())
+
+  @@index([ref])
+}
